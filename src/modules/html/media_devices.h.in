@@ -1,0 +1,5 @@
+#pragma once
+
+namespace caspar::html {
+constexpr char media_devices_script[] = R"js(@MEDIA_DEVICES_JS@)js";
+}

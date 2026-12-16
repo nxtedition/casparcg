@@ -31,6 +31,8 @@
 #include <common/except.h>
 #include <common/memory.h>
 
+#include <boost/signals2/signal.hpp>
+
 #include <chrono>
 #include <map>
 #include <optional>
@@ -50,6 +52,8 @@ struct output::impl
 
     std::mutex                                     consumers_mutex_;
     std::map<int, spl::shared_ptr<frame_consumer>> consumers_;
+
+    boost::signals2::signal<void(const const_frame&, const video_format_desc&)> subscribers_;
 
     std::optional<time_point_t> time_;
 
@@ -103,7 +107,7 @@ struct output::impl
     size_t consumer_count()
     {
         std::lock_guard<std::mutex> lock(consumers_mutex_);
-        return consumers_.size();
+        return consumers_.size() + subscribers_.num_slots();
     }
 
     void operator()(const const_frame&             input_frame1,
@@ -164,6 +168,9 @@ struct output::impl
         }
 
         auto do_send = [this, &consumers](core::video_field field, const core::const_frame& frame) {
+            if (!subscribers_.empty())
+                subscribers_(frame, format_desc_);
+
             std::map<int, std::future<bool>> futures;
 
             for (auto it = consumers.begin(); it != consumers.end();) {
@@ -241,6 +248,18 @@ void output::add(int index, const spl::shared_ptr<frame_consumer>& consumer) { i
 void output::add(const spl::shared_ptr<frame_consumer>& consumer) { impl_->add(consumer); }
 bool output::remove(int index) { return impl_->remove(index); }
 bool output::remove(const spl::shared_ptr<frame_consumer>& consumer) { return impl_->remove(consumer); }
+boost::signals2::scoped_connection output::subscribe(frame_callback callback)
+{
+    return impl_->subscribers_.connect(
+        [callback = std::move(callback)](const const_frame& frame, const video_format_desc& format) {
+            try {
+                callback(frame, format);
+            } catch (...) {
+                // A failed preview must not interrupt delivery to the other outputs.
+                CASPAR_LOG_CURRENT_EXCEPTION();
+            }
+        });
+}
 std::future<bool> output::call(int index, const std::vector<std::wstring>& params)
 {
     return impl_->call(index, params);

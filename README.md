@@ -60,6 +60,33 @@ The most up-to-date documentation is always available at https://casparcg.com/do
 
 Ask questions in the forum: https://casparcgforum.org/
 
+### Capturing a channel in an HTML template
+
+The HTML producer lists each channel as a video input and an audio input in
+`navigator.mediaDevices.enumerateDevices()`. Both use the same device ID.
+For example, to preview channel 1 in a `<video muted autoplay>` element, use
+the following in a module script.
+
+```js
+const channel = { deviceId: { exact: "casparcg-channel-1" } };
+const stream = await navigator.mediaDevices.getUserMedia({ video: channel, audio: channel });
+document.querySelector("video").srcObject = stream;
+
+// When the preview is no longer needed, stop its tracks.
+window.addEventListener("pagehide", () => stream.getTracks().forEach(track => track.stop()));
+```
+
+The channel inputs support selection by `deviceId`. Video follows the mixed
+channel output at its source resolution and field rate.
+Audio uses the first stereo pair. Omit either constraint to capture just one track.
+Requests without a channel device ID use CEF's normal devices. Use a separate
+channel for the preview to avoid video or audio feedback.
+
+Local files and localhost pages have access by default. To allow remote HTTPS
+pages, set `<allow-remote-channel-capture>true</allow-remote-channel-capture>`
+under `<html>` in `casparcg.config`. Enable this only if you trust every page
+loaded in the HTML producer. They can read all channels without a prompt.
+
 Development
 -----------
 

@@ -27,6 +27,10 @@
 #include <common/memory.h>
 #include <core/video_format.h>
 
+#include <boost/signals2/connection.hpp>
+
+#include <functional>
+#include <future>
 #include <memory>
 
 namespace caspar::diagnostics {
@@ -53,6 +57,11 @@ class output final
     void add(int index, const spl::shared_ptr<frame_consumer>& consumer);
     bool remove(const spl::shared_ptr<frame_consumer>& consumer);
     bool remove(int index);
+
+    // Observe each mixed frame (both fields on interlaced channels) without reserving a consumer port.
+    // The callback runs on the channel thread and must not block.
+    using frame_callback = std::function<void(const const_frame&, const video_format_desc&)>;
+    boost::signals2::scoped_connection subscribe(frame_callback callback);
 
     std::future<bool> call(int index, const std::vector<std::wstring>& params);
 

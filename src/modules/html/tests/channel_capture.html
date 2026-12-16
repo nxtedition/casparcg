@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- Copy to the template directory, PLAY 1-10 channel_capture and check the server log. -->
+<title>CasparCG channel capture test</title>
+<pre id="result">Waiting for channel output</pre>
+<script>
+    const result = document.getElementById("result");
+    const tracks = [];
+    function check(condition, message) {
+        if (!condition)
+            throw new Error(message);
+    }
+
+    async function read(track) {
+        const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+        try {
+            const { value: first } = await reader.read();
+            const start = first.timestamp;
+            first.close();
+            const { value: next } = await reader.read();
+            try {
+                check(next.timestamp > start, "Non-increasing " + track.kind + " timestamps");
+                if (track.kind === "video")
+                    check(next.codedWidth && next.codedHeight, "Empty video");
+                else
+                    check(next.numberOfChannels === 2 && next.numberOfFrames > 0, "Invalid audio");
+            } finally {
+                next.close();
+            }
+        } finally {
+            await reader.cancel();
+        }
+    }
+
+    async function test() {
+        const devices = navigator.mediaDevices;
+        const inputs = await devices.enumerateDevices();
+        const video = inputs.find(d => d.kind === "videoinput" && d.deviceId.startsWith("casparcg-channel-"));
+        check(video, "Missing channel video input");
+        const { deviceId } = video;
+        check(inputs.some(d => d.kind === "audioinput" && d.deviceId === deviceId), "Missing channel audio input");
+
+        const exact = { deviceId: { exact: deviceId } };
+        const stream = await devices.getUserMedia({ video: exact, audio: exact });
+        tracks.push(...stream.getTracks());
+        check(stream instanceof MediaStream && tracks.length === 2, "Expected audio and video tracks");
+        await Promise.all(tracks.map(read));
+
+        const clone = stream.getVideoTracks()[0].clone();
+        tracks.push(clone);
+        stream.getTracks().forEach(track => track.stop());
+        const second = await devices.getUserMedia({ video: { deviceId } });
+        tracks.push(...second.getTracks());
+        await Promise.all([read(clone), read(second.getVideoTracks()[0])]);
+
+        const error = await devices.getUserMedia({ audio: { deviceId: "casparcg-channel-0" } }).catch(e => e);
+        check(error.name === "NotFoundError", "Expected an unknown channel to be rejected");
+    }
+
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("Capture timed out")), 5000));
+    Promise.race([test(), timeout]).finally(() => tracks.forEach(track => track.stop())).then(() => {
+        result.textContent = "Channel capture passed";
+        console.log(result.textContent);
+    }, error => {
+        result.textContent = "Channel capture failed: " + error;
+        console.error(result.textContent);
+    });
+</script>

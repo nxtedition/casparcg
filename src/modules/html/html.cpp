@@ -20,6 +20,7 @@
  */
 
 #include "html.h"
+#include "channel_capture.h"
 #include "util.h"
 
 #include "producer/html_cg_proxy.h"
@@ -35,8 +36,8 @@
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/property_tree/ptree.hpp>
-#include <boost/range/algorithm/remove_if.hpp>
 
+#include <map>
 #include <memory>
 #include <utility>
 
@@ -102,9 +103,9 @@ class renderer_application
     : public CefApp
     , CefRenderProcessHandler
 {
-    std::vector<CefRefPtr<CefV8Context>> contexts_;
-    const bool                           enable_gpu_;
-    const bool                           shared_texture_;
+    std::map<int, media_devices> devices_;
+    const bool                   enable_gpu_;
+    const bool                   shared_texture_;
 
   public:
     explicit renderer_application(const bool enable_gpu, const bool shared_texture)
@@ -115,6 +116,16 @@ class renderer_application
 
     CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
 
+    void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> info) override
+    {
+        // Values owned by extra_info are invalidated when this callback returns.
+        if (info && info->HasKey("channels")) {
+            auto& devices        = devices_[browser->GetIdentifier()];
+            devices.channels     = info->GetList("channels")->Copy();
+            devices.allow_remote = info->GetBool("allowRemoteCapture");
+        }
+    }
+
     void
     OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override
     {
@@ -123,7 +134,7 @@ class renderer_application
 
         caspar_log(
             browser, boost::log::trivial::trace, "context for frame " + frame->GetIdentifier().ToString() + " created");
-        contexts_.push_back(context);
+        devices_[browser->GetIdentifier()].install(context);
 
         auto window = context->GetGlobal();
 
@@ -152,21 +163,22 @@ class renderer_application
         if (!frame->IsMain())
             return;
 
-        auto removed =
-            boost::remove_if(contexts_, [&](const CefRefPtr<CefV8Context>& c) { return c->IsSame(context); });
-
-        if (removed != contexts_.end()) {
-            caspar_log(browser,
-                       boost::log::trivial::trace,
-                       "context for frame " + frame->GetIdentifier().ToString() + " released");
-        } else {
-            caspar_log(browser,
-                       boost::log::trivial::warning,
-                       "context for frame " + frame->GetIdentifier().ToString() + " released, but not found");
-        }
+        devices_[browser->GetIdentifier()].deliver = nullptr;
+        caspar_log(browser,
+                   boost::log::trivial::trace,
+                   "context for frame " + frame->GetIdentifier().ToString() + " released");
     }
 
-    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override { contexts_.clear(); }
+    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override { devices_.erase(browser->GetIdentifier()); }
+
+    bool OnProcessMessageReceived(CefRefPtr<CefBrowser>        browser,
+                                  CefRefPtr<CefFrame>          frame,
+                                  CefProcessId                 source_process,
+                                  CefRefPtr<CefProcessMessage> message) override
+    {
+        return source_process == PID_BROWSER && frame->IsMain() &&
+               devices_[browser->GetIdentifier()].on_message(frame, message);
+    }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override
     {

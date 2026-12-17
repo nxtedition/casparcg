@@ -13,7 +13,10 @@ override_dh_installman: debian/casparcg-server-beta.1
 	dh_installman
 	$(RM) debian/casparcg-server-beta.1
 
+# Only the ARM64 package links against the CEF package from the PPA.
+ifeq ($(shell dpkg-architecture -qDEB_HOST_ARCH),arm64)
+CEF_DEPENDS = casparcg-cef-142 (= $(shell dpkg-query -W -f='$${Version}' casparcg-cef-142))
+endif
+
 override_dh_gencontrol:
-	CASPARCG_CEF_VER=$(dpkg-query -W -f='${Version}' casparcg-cef-142)
-	sed -i "s/@CASPARCG_CEF_VER@/${CASPARCG_CEF_VER}/" debian/control
-	dh_gencontrol
+	dh_gencontrol -- -Vcef:Depends="$(CEF_DEPENDS)"

@@ -31,6 +31,13 @@
 
 namespace caspar { namespace core {
 
+struct mixed_image
+{
+    array<const uint8_t>           pixels;
+    std::shared_ptr<core::texture> texture;
+    std::shared_ptr<core::dma_buf> dma_buf = nullptr;
+};
+
 class image_mixer
     : public frame_visitor
     , public frame_factory
@@ -48,8 +55,7 @@ class image_mixer
 
     virtual void update_aspect_ratio(double aspect_ratio) = 0;
 
-    virtual std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<texture>>>
-    render(const struct video_format_desc& format_desc) = 0;
+    virtual std::future<mixed_image> render(const struct video_format_desc& format_desc) = 0;
 
     class mutable_frame create_frame(const void* tag, const struct pixel_format_desc& desc) override = 0;
     class mutable_frame create_frame(const void*                     video_stream_tag,

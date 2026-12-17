@@ -26,6 +26,31 @@ casparcg_add_module_project(html
 )
 target_link_libraries(html PRIVATE ffmpeg CEF::CEF)
 
+# The shared video stream API is experimental and only available in some CEF builds.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_VULKAN AND USE_SYSTEM_CEF)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+    set(CMAKE_REQUIRED_INCLUDES "${CEF_INCLUDE_PATH}")
+    unset(CEF_HAS_SHARED_VIDEO_STREAM CACHE)
+    check_cxx_source_compiles("
+        #include <include/cef_frame.h>
+        static_assert(requires(CefFrame& frame, CefSharedVideoStream& stream,
+                               const CefSharedVideoStreamSettings& settings) {
+            frame.CreateSharedVideoStream(settings);
+            stream.Close();
+            CEF_SHARED_VIDEO_SUBMIT_STREAM_BACKPRESSURE;
+            CEF_SHARED_VIDEO_SUBMIT_BROWSER_BACKPRESSURE;
+        });
+        int main() {}
+    " CEF_HAS_SHARED_VIDEO_STREAM)
+    cmake_pop_check_state()
+    if(CEF_HAS_SHARED_VIDEO_STREAM)
+        target_compile_definitions(html PRIVATE CASPAR_CEF_SHARED_VIDEO_STREAM)
+    endif()
+endif()
+
 target_include_directories(html PRIVATE
     ..
     ${CMAKE_CURRENT_BINARY_DIR}

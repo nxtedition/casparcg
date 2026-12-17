@@ -87,6 +87,30 @@ pages, set `<allow-remote-channel-capture>true</allow-remote-channel-capture>`
 under `<html>` in `casparcg.config`. Enable this only if you trust every page
 loaded in the HTML producer. They can read all channels without a prompt.
 
+### Vulkan channel capture on Linux
+
+Linux x86-64 builds with HTML enabled download and verify CEF 160.0.3 with
+[shared video stream support](https://github.com/nxtedition/cef/tree/codex/shared-video-frame)
+by default. For GPU capture, build with `-DENABLE_VULKAN=ON`. The Linux Docker
+build already enables Vulkan.
+
+To use a locally installed SDK, set `-DUSE_SYSTEM_CEF=ON`, `CEF_INCLUDE_PATH`
+to the SDK root containing `include/cef_frame.h` and `CEF_LIB_PATH` to the
+directory containing the matching `libcef.so` and `libcef_dll_wrapper.a`.
+CMake checks the installed headers for the shared video stream API.
+
+Select `<accelerator>vulkan</accelerator>` and set `<enable-gpu>true</enable-gpu>`
+under `<html>`. Use the same GPU for Vulkan and Chromium. The default ANGLE
+backend for this path is `gl-egl`, with Wayland preferred when available.
+
+The mixer exports square-pixel 8-bit video as a DMA-BUF while a video track
+is active. Each captured channel has its own CEF stream. The renderer passes
+the imported WebCodecs frames directly to the video tracks with their original
+timestamps. Capture drops a frame if the stream or browser is at capacity.
+Outputs that need CPU pixels trigger a separate readback on demand.
+Audio still uses shared memory.
+Older CEF builds, unsupported formats and headless sessions use CPU capture.
+
 Development
 -----------
 

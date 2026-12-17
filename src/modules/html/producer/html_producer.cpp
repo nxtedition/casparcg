@@ -176,7 +176,8 @@ class html_client
         , gpu_enabled_(gpu_enabled)
         , shared_texture_enable_(shared_texture_enable)
         , capture_(dependencies.channels,
-                   env::properties().get(L"configuration.html.allow-remote-channel-capture", false))
+                   env::properties().get(L"configuration.html.allow-remote-channel-capture", false),
+                   gpu_enabled)
 #ifdef WIN32
         , d3d_device_(accelerator::d3d::d3d_device::get_device())
 #endif

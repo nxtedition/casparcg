@@ -91,7 +91,7 @@ transfer::copy_async(const array<const uint8_t>& source, int width, int height, 
     return make_ready_future(std::move(tex));
 }
 
-std::future<array<const uint8_t>> transfer::copy_async(const std::shared_ptr<texture>& source)
+std::future<array<const uint8_t>> transfer::copy_async(const std::shared_ptr<texture>& source, bool sampled)
 {
     auto buf = device_.create_buffer(source->size(), false);
 
@@ -109,15 +109,16 @@ std::future<array<const uint8_t>> transfer::copy_async(const std::shared_ptr<tex
     copyInfo.setRegions(region);
 
     auto token = ctx_->record_and_submit([&](vk::CommandBuffer cmd) {
-        transitionImageLayout(source->id(),
-                              vk::ImageLayout::eRenderingLocalRead,
-                              vk::AccessFlagBits2::eColorAttachmentWrite,
-                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        transitionImageLayout(
+            source->id(),
+            sampled ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eRenderingLocalRead,
+            sampled ? vk::AccessFlagBits2::eShaderSampledRead : vk::AccessFlagBits2::eColorAttachmentWrite,
+            sampled ? vk::PipelineStageFlagBits2::eFragmentShader : vk::PipelineStageFlagBits2::eColorAttachmentOutput,
 
-                              vk::ImageLayout::eTransferSrcOptimal,
-                              vk::AccessFlagBits2::eHostRead,
-                              vk::PipelineStageFlagBits2::eHost,
-                              cmd);
+            vk::ImageLayout::eTransferSrcOptimal,
+            vk::AccessFlagBits2::eTransferRead,
+            vk::PipelineStageFlagBits2::eTransfer,
+            cmd);
         cmd.copyImageToBuffer2(copyInfo);
     });
 

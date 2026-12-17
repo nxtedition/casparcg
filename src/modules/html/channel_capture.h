@@ -19,12 +19,15 @@ class channel_capture
     std::map<int, std::shared_ptr<subscription>>      subscriptions_;
     int                                               next_id_ = 0;
     const bool                                        allow_remote_;
+    const bool                                        gpu_enabled_;
 
   public:
-    explicit channel_capture(const std::vector<spl::shared_ptr<core::video_channel>>& channels, bool allow_remote);
+    explicit channel_capture(const std::vector<spl::shared_ptr<core::video_channel>>& channels,
+                             bool                                                     allow_remote,
+                             bool                                                     gpu_enabled = false);
     CefRefPtr<CefDictionaryValue> extra_info() const;
     bool                          on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMessage> message);
-    void                          clear() { subscriptions_.clear(); }
+    void                          clear();
 };
 
 // Renderer process. Keep the delivery function private to the main V8 context.
@@ -36,6 +39,9 @@ struct media_devices
 
     void install(CefRefPtr<CefV8Context> context);
     bool on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMessage> message);
+#ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
+    bool on_shared_video_frame(CefRefPtr<CefV8Context> context, uint64_t stream_id, CefRefPtr<CefV8Value> value);
+#endif
 };
 
 } // namespace caspar::html

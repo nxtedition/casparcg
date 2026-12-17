@@ -31,6 +31,32 @@
         }
     }
 
+    // A video element holds its current frame. Keep playing beyond the
+    // default CEF stream capacity to catch starvation and unreleased buffers.
+    async function play(deviceId) {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId } } });
+        tracks.push(...stream.getTracks());
+        const video = document.createElement("video");
+        video.muted = true;
+        video.width = 160;
+        video.srcObject = stream;
+        document.body.appendChild(video);
+        try {
+            await video.play();
+            let last = -1;
+            for (let i = 0; i < 10; ++i) {
+                const time = await new Promise(resolve =>
+                    video.requestVideoFrameCallback((_, metadata) => resolve(metadata.mediaTime)));
+                check(time > last, "Playback stalled for " + deviceId);
+                last = time;
+            }
+        } finally {
+            stream.getTracks().forEach(track => track.stop());
+            video.srcObject = null;
+            video.remove();
+        }
+    }
+
     async function test() {
         const devices = navigator.mediaDevices;
         const inputs = await devices.enumerateDevices();
@@ -51,6 +77,27 @@
         const second = await devices.getUserMedia({ video: { deviceId } });
         tracks.push(...second.getTracks());
         await Promise.all([read(clone), read(second.getVideoTracks()[0])]);
+
+        const other = inputs.find(d => d.kind === "videoinput" && d.deviceId.startsWith("casparcg-channel-") &&
+            d.deviceId !== deviceId);
+        if (other) {
+            // Hold a frame across stop and restart. The previous stream ID
+            // can still be in use when this channel is opened again.
+            const previous = await devices.getUserMedia({ video: { deviceId: { exact: other.deviceId } } });
+            const [track] = previous.getVideoTracks();
+            tracks.push(track);
+            const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+            const { value: held } = await reader.read();
+            try {
+                track.stop();
+                await reader.cancel();
+                await read(clone);
+                await Promise.all([play(deviceId), play(other.deviceId)]);
+                check(held.codedWidth > 0, "Previous stream frame was closed prematurely");
+            } finally {
+                held.close();
+            }
+        }
 
         const error = await devices.getUserMedia({ audio: { deviceId: "casparcg-channel-0" } }).catch(e => e);
         check(error.name === "NotFoundError", "Expected an unknown channel to be rejected");

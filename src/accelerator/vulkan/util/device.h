@@ -52,6 +52,7 @@ class device final
 
     vk::PhysicalDeviceMemoryProperties getMemoryProperties();
     vk::Device                         getVkDevice() const;
+    vk::PhysicalDevice                 dma_buf_device() const;
     std::shared_ptr<vulkan_queue>      queue();
     class transfer&                    transfer();
 

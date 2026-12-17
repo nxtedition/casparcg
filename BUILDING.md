@@ -80,7 +80,7 @@ Before beginning, check the build options section below, to decide if you want t
 1. `git clone --single-branch --branch master https://github.com/CasparCG/server casparcg-server-master`
 2. `cd casparcg-server-master`
 3. Install dependencies, this can be done with `sudo ./tools/linux/install-dependencies`
-4. If using system CEF (default & recommended), `sudo add-apt-repository ppa:casparcg/ppa` and `sudo apt-get install casparcg-cef-142-dev`
+4. On Linux x86-64, CMake downloads CEF 160.0.3 automatically. On Ubuntu ARM64, install system CEF with `sudo add-apt-repository ppa:casparcg/ppa` and `sudo apt-get install casparcg-cef-142-dev`.
 5. `mkdir build && cd build`
 6. `cmake ../src` You can add any of the build options from below to this command
 7. `cmake --build . --parallel`
@@ -94,7 +94,9 @@ If all goes to plan, a folder called 'staging' has been created with everything 
 
 -DUSE_STATIC_BOOST=ON - (Linux only, default OFF) statically link against Boost.
 
--DUSE_SYSTEM_CEF=OFF - (Linux only, default ON) use the version of CEF from your OS. This expects to be using builds from https://launchpad.net/~casparcg/+archive/ubuntu/ppa
+-DUSE_SYSTEM_CEF=ON - use a locally installed CEF SDK. This defaults to OFF on Linux x86-64 and ON on other Linux architectures. For an existing build directory that cached ON, pass `-DUSE_SYSTEM_CEF=OFF` to switch to the bundled SDK.
+
+-DENABLE_VULKAN=ON - enable the Vulkan mixer and [GPU channel capture](README.md#vulkan-channel-capture-on-linux). Both the OpenGL and Vulkan builds use the same bundled CEF on Linux x86-64.
 
 -DENABLE_AVX2=ON (Linux only, default OFF) Enable the AVX and AVX2 instruction sets (requires a CPU that supports it)
 

@@ -97,17 +97,20 @@ struct const_frame::impl
     frame_geometry                         geometry_ = frame_geometry::get_default();
     std::any                               opaque_;
     std::shared_ptr<core::texture>         texture_;
+    std::shared_ptr<core::dma_buf>         dma_buf_;
 
     impl(const void*                            tag,
          std::vector<array<const std::uint8_t>> image_data,
          array<const std::int32_t>              audio_data,
          const core::pixel_format_desc&         desc,
-         std::shared_ptr<core::texture>         texture)
+         std::shared_ptr<core::texture>         texture,
+         std::shared_ptr<core::dma_buf>         dma_buf)
         : image_data_(std::move(image_data))
         , audio_data_(std::move(audio_data))
         , desc_(desc)
         , tag_(tag)
-        , texture_(texture)
+        , texture_(std::move(texture))
+        , dma_buf_(std::move(dma_buf))
     {
         if (desc_.planes.size() != image_data_.size()) {
             CASPAR_THROW_EXCEPTION(invalid_argument());
@@ -131,7 +134,12 @@ struct const_frame::impl
         }
     }
 
-    const array<const std::uint8_t>& image_data(std::size_t index) const { return image_data_.at(index); }
+    const array<const std::uint8_t>& image_data(std::size_t index) const
+    {
+        if (index == 0 && dma_buf_)
+            return dma_buf_->readback.get();
+        return image_data_.at(index);
+    }
 
     std::shared_ptr<core::texture> texture() { return texture_; }
 
@@ -147,8 +155,9 @@ const_frame::const_frame(const void*                            tag,
                          std::vector<array<const std::uint8_t>> image_data,
                          array<const std::int32_t>              audio_data,
                          const core::pixel_format_desc&         desc,
-                         std::shared_ptr<core::texture>         texture)
-    : impl_(new impl(tag, std::move(image_data), std::move(audio_data), desc, texture))
+                         std::shared_ptr<core::texture>         texture,
+                         std::shared_ptr<core::dma_buf>         dma_buf)
+    : impl_(new impl(tag, std::move(image_data), std::move(audio_data), desc, std::move(texture), std::move(dma_buf)))
 {
 }
 const_frame::const_frame(mutable_frame&& other)
@@ -173,6 +182,7 @@ const pixel_format_desc& const_frame::pixel_format_desc() const { return impl_->
 const array<const std::uint8_t>& const_frame::image_data(std::size_t index) const { return impl_->image_data(index); }
 const array<const std::int32_t>& const_frame::audio_data() const { return impl_->audio_data_; }
 std::shared_ptr<core::texture>   const_frame::texture() const { return impl_->texture(); }
+std::shared_ptr<core::dma_buf>   const_frame::dma_buf() const { return impl_->dma_buf_; }
 std::size_t                      const_frame::width() const { return impl_->width(); }
 std::size_t                      const_frame::height() const { return impl_->height(); }
 std::size_t                      const_frame::size() const { return impl_->size(); }
@@ -184,8 +194,8 @@ const_frame                      const_frame::with_tag(const void* new_tag) cons
     }
 
     std::vector<array<const std::uint8_t>> image_data_copy = impl_->image_data_;
-    auto                                   new_frame =
-        const_frame(new_tag, std::move(image_data_copy), impl_->audio_data_, impl_->desc_, impl_->texture_);
+    auto                                   new_frame       = const_frame(
+        new_tag, std::move(image_data_copy), impl_->audio_data_, impl_->desc_, impl_->texture_, impl_->dma_buf_);
 
     new_frame.impl_->geometry_ = impl_->geometry_;
     if (impl_->opaque_.has_value()) {

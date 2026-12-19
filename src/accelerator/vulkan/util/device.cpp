@@ -94,6 +94,7 @@ struct device::impl : public std::enable_shared_from_this<impl>
     vkb::PhysicalDevice                _vkb_physical_device;
     vk::PhysicalDeviceMemoryProperties _memoryProperties;
     vk::PhysicalDevice                 _physical_device;
+    bool                               dma_buf_enabled_ = false;
     vk::Device                         _device;
     std::shared_ptr<vulkan_queue>      _queue;
     VmaAllocator                       _allocator;
@@ -164,6 +165,12 @@ struct device::impl : public std::enable_shared_from_this<impl>
         robustness2Features.nullDescriptor = true;
         _vkb_physical_device.enable_extension_features_if_present(robustness2Features);
 
+#if defined(__linux__)
+        const char* extensions[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                                    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                                    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
+        dma_buf_enabled_         = _vkb_physical_device.enable_extensions_if_present(std::size(extensions), extensions);
+#endif
         // Create the logical device
         auto device_builder = vkb::DeviceBuilder(_vkb_physical_device);
         _physical_device    = vk::PhysicalDevice(_vkb_physical_device.physical_device);
@@ -438,6 +445,10 @@ device::~device() {}
 vk::PhysicalDeviceMemoryProperties device::getMemoryProperties() { return impl_->_memoryProperties; }
 vk::Device                         device::getVkDevice() const { return impl_->_device; }
 std::shared_ptr<vulkan_queue>      device::queue() { return impl_->_queue; }
+vk::PhysicalDevice                 device::dma_buf_device() const
+{
+    return impl_->dma_buf_enabled_ ? impl_->_physical_device : vk::PhysicalDevice{};
+}
 class transfer&                    device::transfer() { return *impl_->transfer_; }
 
 std::shared_ptr<texture> device::create_texture(int width, int height, int stride, common::bit_depth depth)

@@ -13,7 +13,13 @@ endif()
 
 set(ENABLE_HTML ON CACHE BOOL "Enable CEF and HTML producer")
 set(USE_STATIC_BOOST OFF CACHE BOOL "Use shared library version of Boost")
-set(USE_SYSTEM_CEF ON CACHE BOOL "Use the version of cef from your OS (only tested with Ubuntu)")
+# The hosted CEF SDK contains Linux x86-64 binaries only.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    set(cef_system_default OFF)
+else()
+    set(cef_system_default ON)
+endif()
+option(USE_SYSTEM_CEF "Use an installed CEF SDK instead of the bundled one" ${cef_system_default})
 set(CASPARCG_BINARY_NAME "casparcg" CACHE STRING "Custom name of the binary to build (this disables some install files)")
 set(ENABLE_AVX2 OFF CACHE BOOL "Enable the AVX2 instruction set (requires a CPU that supports it)")
 set(ENABLE_VULKAN OFF CACHE BOOL "Enable Vulkan support")
@@ -65,11 +71,12 @@ find_package(X11 REQUIRED)
 
 if (ENABLE_HTML)
     if (USE_SYSTEM_CEF)
-        set(CEF_LIB_PATH "/usr/lib/casparcg-cef-142")
+        set(CEF_LIB_PATH "/usr/lib/casparcg-cef-142" CACHE PATH "Directory containing libcef.so and libcef_dll_wrapper.a")
+        set(CEF_INCLUDE_PATH "/usr/include/casparcg-cef-142" CACHE PATH "CEF SDK root containing include/cef_app.h")
 
         add_library(CEF::CEF INTERFACE IMPORTED)
         target_include_directories(CEF::CEF INTERFACE
-            "/usr/include/casparcg-cef-142"
+            "${CEF_INCLUDE_PATH}"
         )
         target_link_libraries(CEF::CEF INTERFACE
             "-Wl,-rpath,${CEF_LIB_PATH} ${CEF_LIB_PATH}/libcef.so"
@@ -78,8 +85,8 @@ if (ENABLE_HTML)
     else()
         casparcg_add_external_project(cef)
         ExternalProject_Add(cef
-            URL https://nxt-artifacts.s3.eu-central-1.amazonaws.com/cef_binary_142.0.17%2Bg60aac24%2Bchromium-142.0.7444.176_linux64_minimal.tar.bz2
-            URL_HASH SHA256=136ffdc219f7cdf14c1c55db2ee95b547633880eebfda4a0d980bab6c52fd85c
+            URL https://nxt-artifacts.s3.eu-central-1.amazonaws.com/cef_binary_160.0.3-shared-video-frame.3772%2Bg38bce38%2Bchromium-160.0.8195.0_linux64_minimal.tar.bz2
+            URL_HASH SHA256=683811142df890c3712f2c849065d13b9ac14a60e74c52dc582e89502154eab7
             DOWNLOAD_DIR ${CASPARCG_DOWNLOAD_CACHE}
             CMAKE_ARGS -DUSE_SANDBOX=Off
             INSTALL_COMMAND ""
@@ -102,26 +109,34 @@ if (ENABLE_HTML)
         target_include_directories(CEF::CEF INTERFACE
             "${SOURCE_DIR}"
         )
+        if (ENABLE_VULKAN)
+            # The pinned SDK provides the stream API. Its headers arrive at build time.
+            target_compile_definitions(CEF::CEF INTERFACE CASPAR_CEF_SHARED_VIDEO_STREAM)
+        endif()
         target_link_libraries(CEF::CEF INTERFACE
             # Note: All of these must be referenced in the BUILD_BYPRODUCTS above, to satisfy ninja
             "${SOURCE_DIR}/Release/libcef.so"
             "${BINARY_DIR}/libcef_dll_wrapper/libcef_dll_wrapper.a"
         )
 
-        install(DIRECTORY ${SOURCE_DIR}/Resources/locales TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Resources/chrome_100_percent.pak TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Resources/chrome_200_percent.pak TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Resources/icudtl.dat TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Resources/resources.pak TYPE LIB)
+        include(GNUInstallDirs)
+        set(cef_install_dir "${CMAKE_INSTALL_LIBDIR}")
+        if (NOT CASPARCG_BINARY_NAME STREQUAL "casparcg")
+            # Keep packaged CEF and its Vulkan loader out of the system library directory.
+            set(cef_install_dir "${cef_install_dir}/${CASPARCG_BINARY_NAME}")
+            list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/../${cef_install_dir}")
+        endif()
 
-        install(FILES ${SOURCE_DIR}/Release/chrome-sandbox TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/libcef.so TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/libEGL.so TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/libGLESv2.so TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/libvk_swiftshader.so TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/libvulkan.so.1 TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/v8_context_snapshot.bin TYPE LIB)
-        install(FILES ${SOURCE_DIR}/Release/vk_swiftshader_icd.json TYPE LIB)
+        install(DIRECTORY ${SOURCE_DIR}/Resources/ DESTINATION "${cef_install_dir}")
+        install(FILES
+            ${SOURCE_DIR}/Release/chrome-sandbox
+            ${SOURCE_DIR}/Release/libcef.so
+            ${SOURCE_DIR}/Release/libvk_swiftshader.so
+            ${SOURCE_DIR}/Release/libvulkan.so.1
+            ${SOURCE_DIR}/Release/v8_context_snapshot.bin
+            ${SOURCE_DIR}/Release/vk_swiftshader_icd.json
+            DESTINATION "${cef_install_dir}"
+        )
     endif()
 endif ()
 

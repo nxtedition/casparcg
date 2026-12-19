@@ -57,7 +57,7 @@ class transfer final
     // Readback (d->h). Records + submits synchronously; the returned deferred
     // future blocks at .get() on the completion wait — the one legitimate CPU
     // wait, because the caller is consuming bytes.
-    std::future<array<const uint8_t>> copy_async(const std::shared_ptr<texture>& source);
+    std::future<array<const uint8_t>> copy_async(const std::shared_ptr<texture>& source, bool sampled = false);
 
   private:
     device&                          device_;

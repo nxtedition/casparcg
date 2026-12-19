@@ -67,6 +67,7 @@
 
 #include <ffmpeg/util/audio_resampler.h>
 
+#include "../channel_capture.h"
 #include "../html.h"
 #include "../util.h"
 
@@ -122,6 +123,7 @@ class html_client
     , public CefLifeSpanHandler
     , public CefLoadHandler
     , public CefDisplayHandler
+    , public CefRequestHandler
 {
     std::wstring                        url_;
     spl::shared_ptr<diagnostics::graph> graph_;
@@ -153,6 +155,7 @@ class html_client
     std::int_least64_t last_frame_time_;
 
     CefRefPtr<CefBrowser> browser_;
+    channel_capture       capture_;
 
 #ifdef WIN32
     std::shared_ptr<accelerator::d3d::d3d_device> const d3d_device_;
@@ -160,7 +163,7 @@ class html_client
 #endif
 
   public:
-    html_client(spl::shared_ptr<core::frame_factory>       frame_factory,
+    html_client(const core::frame_producer_dependencies&   dependencies,
                 const spl::shared_ptr<diagnostics::graph>& graph,
                 core::video_format_desc                    format_desc,
                 bool                                       gpu_enabled,
@@ -168,10 +171,13 @@ class html_client
                 std::wstring                               url)
         : url_(std::move(url))
         , graph_(graph)
-        , frame_factory_(std::move(frame_factory))
+        , frame_factory_(dependencies.frame_factory)
         , format_desc_(std::move(format_desc))
         , gpu_enabled_(gpu_enabled)
         , shared_texture_enable_(shared_texture_enable)
+        , capture_(dependencies.channels,
+                   env::properties().get(L"configuration.html.allow-remote-channel-capture", false),
+                   gpu_enabled)
 #ifdef WIN32
         , d3d_device_(accelerator::d3d::d3d_device::get_device())
 #endif
@@ -195,6 +201,8 @@ class html_client
         closing_   = false;
     }
 
+    CefRefPtr<CefDictionaryValue> extra_info() const { return capture_.extra_info(); }
+
     void reload()
     {
         html::begin_invoke([this] {
@@ -208,6 +216,7 @@ class html_client
         closing_ = true;
 
         html::invoke([this] {
+            capture_.clear();
             if (browser_ != nullptr) {
                 browser_->GetHost()->CloseBrowser(true);
             }
@@ -303,6 +312,8 @@ class html_client
             do_execute_javascript(javascript);
         }
     }
+
+    using CefLifeSpanHandler::WindowOpenDisposition;
 
     bool OnBeforePopup(CefRefPtr<CefBrowser>          browser,
                        CefRefPtr<CefFrame>            frame,
@@ -468,6 +479,7 @@ class html_client
     {
         CASPAR_ASSERT(CefCurrentlyOn(TID_UI));
 
+        capture_.clear();
         browser_ = nullptr;
     }
 
@@ -508,6 +520,19 @@ class html_client
 
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
 
+    CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+    void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus, int, const CefString&) override
+    {
+        capture_.clear();
+    }
+
+    void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override
+    {
+        if (frame->IsMain())
+            capture_.clear();
+    }
+
     void OnLoadError(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame>   frame,
                      ErrorCode             errorCode,
@@ -545,6 +570,9 @@ class html_client
                                   CefRefPtr<CefProcessMessage> message) override
     {
         auto name = message->GetName().ToString();
+
+        if (!closing_ && source_process == PID_RENDERER && frame->IsMain() && capture_.on_message(frame, message))
+            return true;
 
         if (name == REMOVE_MESSAGE_NAME) {
             // TODO fully remove producer
@@ -643,16 +671,16 @@ class html_producer : public core::frame_producer
     CefRefPtr<html_client> client_;
 
   public:
-    html_producer(const spl::shared_ptr<core::frame_factory>& frame_factory,
-                  const core::video_format_desc&              format_desc,
-                  const std::wstring&                         url)
+    html_producer(const core::frame_producer_dependencies& dependencies,
+                  const core::video_format_desc&           format_desc,
+                  const std::wstring&                      url)
         : format_desc_(format_desc)
         , url_(url)
     {
         html::invoke([&] {
             auto gpu = is_gpu_shared_texture_enabled();
 
-            client_ = new html_client(frame_factory, graph_, format_desc, gpu.first, gpu.second, url_);
+            client_ = new html_client(dependencies, graph_, format_desc, gpu.first, gpu.second, url_);
 
             CefWindowInfo window_info;
             window_info.bounds.width                 = format_desc.square_width;
@@ -664,7 +692,8 @@ class html_producer : public core::frame_producer
             browser_settings.webgl = gpu.first ? cef_state_t::STATE_ENABLED : cef_state_t::STATE_DISABLED;
             double fps             = format_desc.fps;
             browser_settings.windowless_frame_rate = int(ceil(fps));
-            CefBrowserHost::CreateBrowser(window_info, client_.get(), url, browser_settings, nullptr, nullptr);
+            CefBrowserHost::CreateBrowser(
+                window_info, client_.get(), url, browser_settings, client_->extra_info(), nullptr);
         });
     }
 
@@ -773,7 +802,7 @@ spl::shared_ptr<core::frame_producer> create_cg_producer(const core::frame_produ
         format_desc.square_height = *height;
     }
 
-    return spl::make_shared<html_producer>(dependencies.frame_factory, format_desc, url);
+    return spl::make_shared<html_producer>(dependencies, format_desc, url);
 }
 
 spl::shared_ptr<core::frame_producer> create_producer(const core::frame_producer_dependencies& dependencies,

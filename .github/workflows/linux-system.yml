@@ -40,14 +40,14 @@ jobs:
                       arch: amd64
                       container: debian:trixie # Debian 13
                       apt_prefix: ""
-                      upload_artifacts: false # Because of CEF, this is not built correctly
+                      upload_artifacts: false
                     - os: ubuntu-latest
                       family: debian
                       distribution: sid
                       arch: amd64
                       container: debian:sid # Debian Testing
                       apt_prefix: ""
-                      upload_artifacts: false # Because of CEF, this is not built correctly
+                      upload_artifacts: false
                       experimental: true
                     - os: ubuntu-latest
                       family: archlinux
@@ -110,14 +110,8 @@ jobs:
                   # Install build dependencies
                   $APT_PREFIX apt-get -y build-dep .
 
-                  if [[ "${{ matrix.family }}" == "ubuntu" ]]; then
-                    # update the control file to reference the current cef version
-                    CASPARCG_CEF_VER=$(dpkg-query -W -f='${Version}' casparcg-cef-142)
-                    sed -i "s/@CASPARCG_CEF_VER@/${CASPARCG_CEF_VER}/" debian/control
-
-                    # Download required packages
+                  if [[ "${{ matrix.family }}" == "ubuntu" && "${{ matrix.upload_artifacts }}" == "true" ]]; then
                     cd ..
-                    apt-get download casparcg-cef-142=$CASPARCG_CEF_VER
                     apt-get download casparcg-scanner
                   fi
               env:

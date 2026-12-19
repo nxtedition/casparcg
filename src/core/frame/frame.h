@@ -3,9 +3,11 @@
 #include <common/array.h>
 
 #include <any>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -17,6 +19,21 @@ class texture
     virtual ~texture() {}
     virtual void bind(int index) = 0;
     virtual void unbind()        = 0;
+};
+
+// Single-plane, top-left BGRA8 with straight alpha. The descriptor and its
+// storage stay valid until the last consumer drops its shared reference.
+struct dma_buf
+{
+    int               fd              = -1;
+    uint32_t          stride          = 0;
+    uint64_t          offset          = 0;
+    uint64_t          allocation_size = 0;
+    uint64_t          modifier        = 0;
+    std::atomic<bool> reusable{true};
+
+    // CPU consumers share one deferred readback of the original mixer image.
+    std::shared_future<array<const uint8_t>> readback;
 };
 
 class mutable_frame final
@@ -71,7 +88,8 @@ class const_frame final
                          std::vector<array<const std::uint8_t>> image_data,
                          array<const std::int32_t>              audio_data,
                          const struct pixel_format_desc&        desc,
-                         std::shared_ptr<core::texture>         texture = nullptr);
+                         std::shared_ptr<core::texture>         texture = nullptr,
+                         std::shared_ptr<core::dma_buf>         dma_buf = nullptr);
     const_frame(const const_frame& other);
     const_frame(mutable_frame&& other);
 
@@ -86,6 +104,7 @@ class const_frame final
     const array<const std::int32_t>& audio_data() const;
 
     std::shared_ptr<core::texture> texture() const;
+    std::shared_ptr<core::dma_buf> dma_buf() const;
 
     std::size_t width() const;
 

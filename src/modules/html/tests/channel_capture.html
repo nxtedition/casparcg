@@ -1,0 +1,137 @@
+<!doctype html>
+<!-- Copy to the template directory, PLAY 1-10 channel_capture and check the server log. -->
+<title>CasparCG channel capture test</title>
+<pre id="result">Waiting for channel output</pre>
+<script>
+    const result = document.getElementById("result");
+    const tracks = [];
+    function check(condition, message) {
+        if (!condition)
+            throw new Error(message);
+    }
+
+    async function read(track) {
+        const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+        try {
+            const { value: first } = await reader.read();
+            const start = first.timestamp;
+            first.close();
+            const { value: next } = await reader.read();
+            try {
+                check(next.timestamp > start, "Non-increasing " + track.kind + " timestamps");
+                const settings = track.getSettings();
+                if (track.kind === "video") {
+                    check(next.codedWidth && next.codedHeight, "Empty video");
+                    check(settings.width === next.displayWidth && settings.height === next.displayHeight &&
+                        settings.frameRate > 0, "Incorrect video settings");
+                } else {
+                    check(next.numberOfChannels === 2 && next.numberOfFrames > 0, "Invalid audio");
+                    check(settings.channelCount === 2 && settings.sampleRate === next.sampleRate, "Incorrect audio settings");
+                }
+            } finally {
+                next.close();
+            }
+        } finally {
+            await reader.cancel();
+        }
+    }
+
+    // A video element holds its current frame. Keep playing beyond the
+    // default CEF stream capacity to catch starvation and unreleased buffers.
+    async function play(deviceId) {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId } } });
+        tracks.push(...stream.getTracks());
+        const video = document.createElement("video");
+        video.muted = true;
+        video.width = 160;
+        video.srcObject = stream;
+        document.body.appendChild(video);
+        try {
+            await video.play();
+            let last = -1;
+            for (let i = 0; i < 10; ++i) {
+                const time = await new Promise(resolve =>
+                    video.requestVideoFrameCallback((_, metadata) => resolve(metadata.mediaTime)));
+                check(time > last, "Playback stalled for " + deviceId);
+                last = time;
+            }
+        } finally {
+            stream.getTracks().forEach(track => track.stop());
+            video.srcObject = null;
+            video.remove();
+        }
+    }
+
+    async function test() {
+        const devices = navigator.mediaDevices;
+        const inputs = await devices.enumerateDevices();
+        const video = inputs.find(d => d.kind === "videoinput" && d.deviceId.startsWith("casparcg-channel-"));
+        check(video, "Missing channel video input");
+        const { deviceId } = video;
+        check(inputs.some(d => d.kind === "audioinput" && d.deviceId === deviceId), "Missing channel audio input");
+
+        const exact = { deviceId: { exact: deviceId } };
+        const stream = await devices.getUserMedia({ video: exact, audio: exact });
+        tracks.push(...stream.getTracks());
+        check(stream instanceof MediaStream && tracks.length === 2, "Expected audio and video tracks");
+        const settings = stream.getVideoTracks()[0].getSettings();
+        check(settings.deviceId === deviceId && settings.width > 0 && settings.height > 0 &&
+            settings.frameRate > 0, "Missing initial video settings");
+        await Promise.all(tracks.map(read));
+
+        // Leave capture active during both transitions. Each document must
+        // receive fresh frames before proceeding to the next step.
+        const url = new URL(location.href);
+        if (!url.searchParams.has("navigated")) {
+            if (url.hash !== "#reload") {
+                history.replaceState(null, "", "#reload");
+                location.reload();
+            } else {
+                url.hash = "";
+                url.searchParams.set("navigated", "1");
+                location.replace(url);
+            }
+            return new Promise(() => {});
+        }
+
+        const clone = stream.getVideoTracks()[0].clone();
+        tracks.push(clone);
+        stream.getTracks().forEach(track => track.stop());
+        const second = await devices.getUserMedia({ video: { deviceId } });
+        tracks.push(...second.getTracks());
+        await Promise.all([read(clone), read(second.getVideoTracks()[0])]);
+
+        const other = inputs.find(d => d.kind === "videoinput" && d.deviceId.startsWith("casparcg-channel-") &&
+            d.deviceId !== deviceId);
+        if (other) {
+            // Hold a frame across stop and restart. The previous stream ID
+            // can still be in use when this channel is opened again.
+            const previous = await devices.getUserMedia({ video: { deviceId: { exact: other.deviceId } } });
+            const [track] = previous.getVideoTracks();
+            tracks.push(track);
+            const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+            const { value: held } = await reader.read();
+            try {
+                track.stop();
+                await reader.cancel();
+                await read(clone);
+                await Promise.all([play(deviceId), play(other.deviceId)]);
+                check(held.codedWidth > 0, "Previous stream frame was closed prematurely");
+            } finally {
+                held.close();
+            }
+        }
+
+        const error = await devices.getUserMedia({ audio: { deviceId: "casparcg-channel-0" } }).catch(e => e);
+        check(error.name === "NotFoundError", "Expected an unknown channel to be rejected");
+    }
+
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("Capture timed out")), 5000));
+    Promise.race([test(), timeout]).finally(() => tracks.forEach(track => track.stop())).then(() => {
+        result.textContent = "Channel capture passed";
+        console.log(result.textContent);
+    }, error => {
+        result.textContent = "Channel capture failed: " + error;
+        console.error(result.textContent);
+    });
+</script>

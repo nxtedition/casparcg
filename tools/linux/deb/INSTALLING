@@ -1,8 +1,8 @@
 Installation from Graphical User Interface
 
-    Double click on the casparcg-cef package. Click the install
-    button and follow the prompts. This can then be repeated for
-    the casparcg-server and casparcg-scanner packages if desired.
+    Double click on the casparcg-server package and follow the prompts.
+    On amd64 the server package includes CEF. Repeat for casparcg-scanner
+    if desired.
 
 Installation from Command Line
 

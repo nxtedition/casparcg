@@ -22,10 +22,10 @@
 #pragma once
 
 #include <common/bit_depth.h>
+#include <memory>
 
 #ifdef WIN32
 #include <core/frame/pixel_format.h>
-#include <memory>
 namespace caspar::accelerator::d3d {
 class d3d_texture2d;
 }
@@ -41,6 +41,10 @@ class frame_factory
     virtual ~frame_factory()                       = default;
 
     frame_factory(const frame_factory&) = delete;
+
+    // Hold the returned lease while subscribing to DMA-BUF output. Other
+    // accelerators keep delivering conventional frames.
+    virtual std::shared_ptr<void> request_dma_buf() { return {}; }
 
     virtual class mutable_frame create_frame(const void* video_stream_tag, const struct pixel_format_desc& desc) = 0;
     virtual class mutable_frame

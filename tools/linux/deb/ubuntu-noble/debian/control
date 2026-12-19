@@ -3,7 +3,8 @@ Maintainer: Julian Waller <git@julusian.co.uk>
 Section: video
 Priority: optional
 Standards-Version: 4.6.0.1
-Build-Depends: cmake,
+Build-Depends: ca-certificates,
+               cmake,
                debhelper-compat (= 13),
                dh-exec,
                libavcodec-dev,
@@ -20,6 +21,7 @@ Build-Depends: cmake,
                libboost-regex-dev,
                libboost-system-dev,
                libboost-thread-dev,
+               libegl-dev,
                libicu-dev,
                libglew-dev,
                libjpeg-dev,
@@ -33,14 +35,21 @@ Build-Depends: cmake,
                pkg-config,
                txt2man,
                zlib1g-dev,
-               casparcg-cef-142-dev
+               libasound2t64,
+               libatk-bridge2.0-0t64,
+               libgbm1,
+               libnss3,
+               libpango-1.0-0,
+               libxcomposite1,
+               libxdamage1,
+               libxkbcommon0
 Homepage: https://github.com/CasparCG/server/
 Vcs-Git: https://github.com/CasparCG/server.git
 Vcs-Browser: https://github.com/CasparCG/server/
 
 Package: casparcg-server-beta
 Pre-Depends: ${misc:Pre-Depends}
-Depends: fonts-liberation, casparcg-cef-142 (= @CASPARCG_CEF_VER@), ${misc:Depends}, ${shlibs:Depends}
+Depends: fonts-liberation, ${misc:Depends}, ${shlibs:Depends}
 Architecture: amd64
 Description: layered real-time video compositor to multiple outputs
  Play out professional graphics, audio and video to multiple outputs as a

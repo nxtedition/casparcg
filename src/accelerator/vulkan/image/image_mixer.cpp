@@ -24,6 +24,9 @@
 
 #include "../util/buffer.h"
 #include "../util/device.h"
+#if defined(__linux__)
+#include "../util/dma_buf.h"
+#endif
 #include "../util/renderpass.h"
 #include "../util/texture.h"
 #include "../util/transfer.h"
@@ -76,10 +79,24 @@ class image_renderer
 {
     spl::shared_ptr<device> vulkan_;
     image_kernel            kernel_;
+#if defined(__linux__)
+    std::shared_ptr<void>             dma_buf_demand_ = std::make_shared<int>(0);
+    std::unique_ptr<dma_buf_exporter> exporter_;
+    bool                              export_failed_ = false;
+#endif
     const size_t            max_frame_size_;
     common::bit_depth       depth_;
 
   public:
+    std::shared_ptr<void> request_dma_buf() const
+    {
+#if defined(__linux__)
+        if (depth_ == common::bit_depth::bit8 && vulkan_->dma_buf_device())
+            return dma_buf_demand_;
+#endif
+        return {};
+    }
+
     explicit image_renderer(const spl::shared_ptr<device>& vulkan, const size_t max_frame_size, common::bit_depth depth)
         : vulkan_(vulkan)
         , kernel_(vulkan_, depth)
@@ -88,31 +105,42 @@ class image_renderer
     {
     }
 
-    std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
-    operator()(std::vector<layer> layers, const core::video_format_desc& format_desc)
+    std::future<core::mixed_image> operator()(std::vector<layer> layers, const core::video_format_desc& format_desc)
     {
         if (layers.empty()) { // Bypass GPU with empty frame.
             static const std::vector<uint8_t, boost::alignment::aligned_allocator<uint8_t, 32>> buffer(max_frame_size_,
                                                                                                        0);
-            return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
+            return make_ready_future<core::mixed_image>(
                 {array<const std::uint8_t>(buffer.data(), format_desc.size, true), nullptr});
         }
 
-        // Record + submit synchronously on the caller's (mixer) thread; the only
-        // CPU wait is the readback future's .get() downstream (it consumes bytes).
+        // Submit on the mixer thread. Resolve the completion token downstream.
         auto pass   = kernel_.create_renderpass(format_desc.square_width, format_desc.square_height);
         auto target = pass->default_attachment();
         draw(target, std::move(layers), format_desc, pass);
 
         pass->commit();
 
+#if defined(__linux__)
+        // A subscription holds a lease only while it needs video. Only
+        // square-pixel formats match the mixer's actual attachment size.
+        if (dma_buf_demand_.use_count() > 1 && !export_failed_ && format_desc.width == target->width() &&
+            format_desc.height == target->height()) {
+            try {
+                if (!exporter_)
+                    exporter_ = std::make_unique<dma_buf_exporter>(vulkan_);
+                return exporter_->render(target);
+            } catch (const std::exception& e) {
+                export_failed_ = true;
+                CASPAR_LOG(warning) << L"[Vulkan] DMA-BUF export unavailable, using CPU frames: " << e.what();
+            }
+        }
+#endif
         auto readback = vulkan_->transfer().copy_async(target);
 
-        return std::async(std::launch::deferred,
-                          [readback = std::move(readback)]() mutable
-                              -> std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>> {
-                              return {std::move(readback.get()), nullptr};
-                          });
+        return std::async(std::launch::deferred, [readback = std::move(readback)]() mutable -> core::mixed_image {
+            return {std::move(readback.get()), nullptr};
+        });
     }
 
     common::bit_depth depth() const { return depth_; }
@@ -336,8 +364,7 @@ struct image_mixer::impl
         layer_stack_.resize(transform_stack_.back().image_transform.layer_depth);
     }
 
-    std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
-    render(const core::video_format_desc& format_desc)
+    std::future<core::mixed_image> render(const core::video_format_desc& format_desc)
     {
         return renderer_(std::move(layers_), format_desc);
     }
@@ -400,12 +427,12 @@ image_mixer::image_mixer(const spl::shared_ptr<device>& vulkan,
 {
 }
 image_mixer::~image_mixer() {}
+std::shared_ptr<void> image_mixer::request_dma_buf() { return impl_->renderer_.request_dma_buf(); }
 void image_mixer::push(const core::frame_transform& transform) { impl_->push(transform); }
 void image_mixer::visit(const core::const_frame& frame) { impl_->visit(frame); }
 void image_mixer::pop() { impl_->pop(); }
 void image_mixer::update_aspect_ratio(double aspect_ratio) { impl_->update_aspect_ratio(aspect_ratio); }
-std::future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>
-image_mixer::render(const core::video_format_desc& format_desc)
+std::future<core::mixed_image> image_mixer::render(const core::video_format_desc& format_desc)
 {
     return impl_->render(format_desc);
 }

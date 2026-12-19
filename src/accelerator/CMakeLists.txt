@@ -97,9 +97,17 @@ IF (ENABLE_VULKAN)
 	set(SHADER_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vulkan/image)
 	set(SHADER_BINARY_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vulkan/image)
 
-	file(GLOB SHADERS
+	set(SHADERS
 		${SHADER_SOURCE_DIR}/vertex_shader.vert
 		${SHADER_SOURCE_DIR}/fragment_shader.frag)
+
+	if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		list(APPEND SOURCES vulkan/util/dma_buf.cpp)
+		list(APPEND HEADERS vulkan/util/dma_buf.h vulkan_export_vertex.h vulkan_export_fragment.h)
+		list(APPEND SHADERS ${SHADER_SOURCE_DIR}/export_vertex.vert ${SHADER_SOURCE_DIR}/export_fragment.frag)
+		bin2c("vulkan/image/export_vertex.spv" "vulkan_export_vertex.h" "caspar::accelerator::vulkan" "export_vertex")
+		bin2c("vulkan/image/export_fragment.spv" "vulkan_export_fragment.h" "caspar::accelerator::vulkan" "export_fragment")
+	endif()
 
 	foreach(source IN LISTS SHADERS)
 		get_filename_component(FILENAME ${source} NAME_WLE)

@@ -20,6 +20,7 @@
  */
 
 #include "html.h"
+#include "channel_capture.h"
 #include "util.h"
 
 #include "producer/html_cg_proxy.h"
@@ -31,12 +32,14 @@
 
 #include <core/producer/cg_proxy.h>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/asio.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/property_tree/ptree.hpp>
-#include <boost/range/algorithm/remove_if.hpp>
 
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <utility>
 
@@ -102,9 +105,17 @@ class renderer_application
     : public CefApp
     , CefRenderProcessHandler
 {
-    std::vector<CefRefPtr<CefV8Context>> contexts_;
-    const bool                           enable_gpu_;
-    const bool                           shared_texture_;
+    std::map<int, media_devices> devices_;
+    const bool                   enable_gpu_;
+    const bool                   shared_texture_;
+
+    // During navigation CEF can create a new browser before destroying the old
+    // one with the same ID. C++ wrapper addresses can also change across calls.
+    media_devices* find_devices(const CefRefPtr<CefBrowser>& browser)
+    {
+        auto it = devices_.find(browser->GetIdentifier());
+        return it != devices_.end() && browser->IsSame(it->second.owner) ? &it->second : nullptr;
+    }
 
   public:
     explicit renderer_application(const bool enable_gpu, const bool shared_texture)
@@ -115,6 +126,18 @@ class renderer_application
 
     CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
 
+    void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> info) override
+    {
+        auto& devices = devices_[browser->GetIdentifier()];
+        devices       = {};
+        devices.owner = browser;
+        // Values owned by extra_info are invalidated when this callback returns.
+        if (info && info->HasKey("channels")) {
+            devices.channels     = info->GetList("channels")->Copy();
+            devices.allow_remote = info->GetBool("allowRemoteCapture");
+        }
+    }
+
     void
     OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override
     {
@@ -123,7 +146,8 @@ class renderer_application
 
         caspar_log(
             browser, boost::log::trivial::trace, "context for frame " + frame->GetIdentifier().ToString() + " created");
-        contexts_.push_back(context);
+        if (auto* devices = find_devices(browser))
+            devices->install(context);
 
         auto window = context->GetGlobal();
 
@@ -152,21 +176,45 @@ class renderer_application
         if (!frame->IsMain())
             return;
 
-        auto removed =
-            boost::remove_if(contexts_, [&](const CefRefPtr<CefV8Context>& c) { return c->IsSame(context); });
-
-        if (removed != contexts_.end()) {
-            caspar_log(browser,
-                       boost::log::trivial::trace,
-                       "context for frame " + frame->GetIdentifier().ToString() + " released");
-        } else {
-            caspar_log(browser,
-                       boost::log::trivial::warning,
-                       "context for frame " + frame->GetIdentifier().ToString() + " released, but not found");
+        if (auto* devices = find_devices(browser);
+            devices && devices->active_context && context->IsSame(devices->active_context)) {
+            devices->deliver        = nullptr;
+            devices->active_context = nullptr;
         }
+        caspar_log(browser,
+                   boost::log::trivial::trace,
+                   "context for frame " + frame->GetIdentifier().ToString() + " released");
     }
 
-    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override { contexts_.clear(); }
+    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override
+    {
+        if (find_devices(browser))
+            devices_.erase(browser->GetIdentifier());
+    }
+
+    bool OnProcessMessageReceived(CefRefPtr<CefBrowser>        browser,
+                                  CefRefPtr<CefFrame>          frame,
+                                  CefProcessId                 source_process,
+                                  CefRefPtr<CefProcessMessage> message) override
+    {
+        if (source_process != PID_BROWSER || !frame->IsMain())
+            return false;
+        auto* devices = find_devices(browser);
+        return devices && devices->on_message(frame, message);
+    }
+
+#ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
+    bool OnSharedVideoFrame(CefRefPtr<CefBrowser>   browser,
+                            CefRefPtr<CefFrame>     frame,
+                            CefRefPtr<CefV8Context> context,
+                            uint64_t                stream_id,
+                            uint64_t /*frame_id*/,
+                            CefRefPtr<CefV8Value> value) override
+    {
+        auto* devices = find_devices(browser);
+        return frame->IsMain() && devices && devices->on_shared_video_frame(context, stream_id, value);
+    }
+#endif
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override
     {
@@ -175,9 +223,17 @@ class renderer_application
 
             auto default_backend = L""; // Let CEF choose what is best
 #if __unix__
-            // If there is no X server, Chromium requires us to force it to the angle backend
             if (getenv("DISPLAY") == nullptr)
                 default_backend = L"vulkan";
+#ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
+            // Prefer the native EGL display over XWayland for DMA-BUF imports.
+            if (boost::iequals(env::properties().get(L"configuration.accelerator", L"auto"), L"vulkan") &&
+                (getenv("WAYLAND_DISPLAY") || getenv("DISPLAY"))) {
+                default_backend = L"gl-egl";
+                if (getenv("WAYLAND_DISPLAY") && !command_line->HasSwitch("ozone-platform"))
+                    command_line->AppendSwitchWithValue("ozone-platform", "wayland");
+            }
+#endif
 #endif
 
             // This gives better performance on the gpu->cpu readback, but can perform worse with intense templates
@@ -188,7 +244,7 @@ class renderer_application
         }
 
 #if __unix__
-        if (getenv("DISPLAY") == nullptr) {
+        if (!command_line->HasSwitch("ozone-platform") && getenv("DISPLAY") == nullptr) {
             command_line->AppendSwitchWithValue("ozone-platform", "headless");
         }
 #endif
@@ -224,7 +280,17 @@ bool intercept_command_line(int argc, char** argv)
     CefMainArgs main_args(argc, argv);
 #endif
 
-    return CefExecuteProcess(main_args, CefRefPtr<CefApp>(new renderer_application(false, false)), nullptr) >= 0;
+    const int result = CefExecuteProcess(main_args, CefRefPtr<CefApp>(new renderer_application(false, false)), nullptr);
+    if (result < 0)
+        return false;
+
+#if defined(__linux__) && CEF_VERSION_MAJOR >= 160
+    // Chromium can reset the stack canary after forking a subprocess. Exit
+    // before returning through CasparCG stack frames created before the fork.
+    std::exit(result);
+#else
+    return true;
+#endif
 }
 
 void init(const core::module_dependencies& dependencies)

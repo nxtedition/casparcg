@@ -9,9 +9,12 @@
     const inputs = new Map();
     const streams = new Map();
     let nextStreamId = 0;
-    for (const channel of channels) {
+    for (const [channel, width, height, frameRate, sampleRate] of channels) {
         const deviceId = `casparcg-channel-${channel}`;
-        inputs.set(deviceId, { channel, video: new Set(), audio: new Set(), streamId: 0, lastTimestamp: -1 });
+        inputs.set(deviceId, {
+            channel, video: new Set(), audio: new Set(), streamId: 0, lastTimestamp: -1,
+            videoSettings: { width, height, frameRate }, audioSettings: { channelCount: 2, sampleRate }
+        });
     }
 
     devices.enumerateDevices = async () => {
@@ -34,14 +37,21 @@
         return match;
     }
 
+    function describeTrack(track, input, deviceId) {
+        const settings = track.getSettings.bind(track);
+        const clone = track.clone.bind(track);
+        const format = track.kind === "video" ? input.videoSettings : input.audioSettings;
+        Object.defineProperty(track, "label", { value: `CasparCG Channel ${input.channel}` });
+        track.getSettings = () => ({ ...settings(), ...format, deviceId, groupId: deviceId });
+        track.clone = () => describeTrack(clone(), input, deviceId);
+        return track;
+    }
+
     function addTrack(stream, deviceId, kind) {
         const input = inputs.get(deviceId);
         const writers = input[kind];
-        const track = new MediaStreamTrackGenerator({ kind });
+        const track = describeTrack(new MediaStreamTrackGenerator({ kind }), input, deviceId);
         const writer = track.writable.getWriter();
-        const settings = track.getSettings.bind(track);
-        Object.defineProperty(track, "label", { value: `CasparCG Channel ${input.channel}` });
-        track.getSettings = () => ({ ...settings(), deviceId, groupId: deviceId });
         const update = () => subscribe(input.channel, input.streamId, input.audio.size > 0);
         // Chromium rejects the next write after the last track or clone stops.
         const release = () => {
@@ -101,16 +111,21 @@
         }
     }
 
-    function deliver(channel, streamId, timestamp, width, height, displayWidth, sampleRate, video, audio) {
+    function deliver(channel, streamId, timestamp, width, height, displayWidth, sampleRate, frameRate, video, audio) {
         const input = inputs.get(`casparcg-channel-${channel}`);
+        if (input.streamId === streamId)
+            input.videoSettings.frameRate = frameRate;
         if (video && input.streamId === streamId && input.video.size && Math.floor(timestamp) > input.lastTimestamp) {
             input.lastTimestamp = Math.floor(timestamp);
+            input.videoSettings.width = displayWidth;
+            input.videoSettings.height = height;
             write(input.video, new VideoFrame(video, {
                 format: "BGRA", codedWidth: width, codedHeight: height, displayWidth, displayHeight: height,
                 timestamp, transfer: [video]
             }));
         }
         if (audio && input.audio.size) {
+            input.audioSettings.sampleRate = sampleRate;
             write(input.audio, new AudioData({
                 format: "s32", sampleRate, numberOfChannels: 2, numberOfFrames: audio.byteLength / 8,
                 timestamp, data: audio, transfer: [audio]
@@ -126,6 +141,8 @@
         }
         // CPU and GPU deliveries can overlap during format changes.
         input.lastTimestamp = frame.timestamp;
+        input.videoSettings.width = frame.displayWidth;
+        input.videoSettings.height = frame.displayHeight;
         write(input.video, frame);
         return true;
     };

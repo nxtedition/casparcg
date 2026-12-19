@@ -109,6 +109,14 @@ class renderer_application
     const bool                   enable_gpu_;
     const bool                   shared_texture_;
 
+    // During navigation CEF can create a new browser before destroying the old
+    // one with the same ID. C++ wrapper addresses can also change across calls.
+    media_devices* find_devices(const CefRefPtr<CefBrowser>& browser)
+    {
+        auto it = devices_.find(browser->GetIdentifier());
+        return it != devices_.end() && browser->IsSame(it->second.owner) ? &it->second : nullptr;
+    }
+
   public:
     explicit renderer_application(const bool enable_gpu, const bool shared_texture)
         : enable_gpu_(enable_gpu)
@@ -120,9 +128,11 @@ class renderer_application
 
     void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> info) override
     {
+        auto& devices = devices_[browser->GetIdentifier()];
+        devices       = {};
+        devices.owner = browser;
         // Values owned by extra_info are invalidated when this callback returns.
         if (info && info->HasKey("channels")) {
-            auto& devices        = devices_[browser->GetIdentifier()];
             devices.channels     = info->GetList("channels")->Copy();
             devices.allow_remote = info->GetBool("allowRemoteCapture");
         }
@@ -136,7 +146,8 @@ class renderer_application
 
         caspar_log(
             browser, boost::log::trivial::trace, "context for frame " + frame->GetIdentifier().ToString() + " created");
-        devices_[browser->GetIdentifier()].install(context);
+        if (auto* devices = find_devices(browser))
+            devices->install(context);
 
         auto window = context->GetGlobal();
 
@@ -165,21 +176,31 @@ class renderer_application
         if (!frame->IsMain())
             return;
 
-        devices_[browser->GetIdentifier()].deliver = nullptr;
+        if (auto* devices = find_devices(browser);
+            devices && devices->active_context && context->IsSame(devices->active_context)) {
+            devices->deliver        = nullptr;
+            devices->active_context = nullptr;
+        }
         caspar_log(browser,
                    boost::log::trivial::trace,
                    "context for frame " + frame->GetIdentifier().ToString() + " released");
     }
 
-    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override { devices_.erase(browser->GetIdentifier()); }
+    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override
+    {
+        if (find_devices(browser))
+            devices_.erase(browser->GetIdentifier());
+    }
 
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser>        browser,
                                   CefRefPtr<CefFrame>          frame,
                                   CefProcessId                 source_process,
                                   CefRefPtr<CefProcessMessage> message) override
     {
-        return source_process == PID_BROWSER && frame->IsMain() &&
-               devices_[browser->GetIdentifier()].on_message(frame, message);
+        if (source_process != PID_BROWSER || !frame->IsMain())
+            return false;
+        auto* devices = find_devices(browser);
+        return devices && devices->on_message(frame, message);
     }
 
 #ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
@@ -187,13 +208,11 @@ class renderer_application
                             CefRefPtr<CefFrame>     frame,
                             CefRefPtr<CefV8Context> context,
                             uint64_t                stream_id,
-                            uint64_t                /*frame_id*/,
-                            CefRefPtr<CefV8Value>   value) override
+                            uint64_t /*frame_id*/,
+                            CefRefPtr<CefV8Value> value) override
     {
-        auto it = devices_.find(browser->GetIdentifier());
-        if (!frame->IsMain() || it == devices_.end())
-            return false;
-        return it->second.on_shared_video_frame(context, stream_id, value);
+        auto* devices = find_devices(browser);
+        return frame->IsMain() && devices && devices->on_shared_video_frame(context, stream_id, value);
     }
 #endif
 

@@ -19,10 +19,15 @@
             const { value: next } = await reader.read();
             try {
                 check(next.timestamp > start, "Non-increasing " + track.kind + " timestamps");
-                if (track.kind === "video")
+                const settings = track.getSettings();
+                if (track.kind === "video") {
                     check(next.codedWidth && next.codedHeight, "Empty video");
-                else
+                    check(settings.width === next.displayWidth && settings.height === next.displayHeight &&
+                        settings.frameRate > 0, "Incorrect video settings");
+                } else {
                     check(next.numberOfChannels === 2 && next.numberOfFrames > 0, "Invalid audio");
+                    check(settings.channelCount === 2 && settings.sampleRate === next.sampleRate, "Incorrect audio settings");
+                }
             } finally {
                 next.close();
             }
@@ -69,7 +74,25 @@
         const stream = await devices.getUserMedia({ video: exact, audio: exact });
         tracks.push(...stream.getTracks());
         check(stream instanceof MediaStream && tracks.length === 2, "Expected audio and video tracks");
+        const settings = stream.getVideoTracks()[0].getSettings();
+        check(settings.deviceId === deviceId && settings.width > 0 && settings.height > 0 &&
+            settings.frameRate > 0, "Missing initial video settings");
         await Promise.all(tracks.map(read));
+
+        // Leave capture active during both transitions. Each document must
+        // receive fresh frames before proceeding to the next step.
+        const url = new URL(location.href);
+        if (!url.searchParams.has("navigated")) {
+            if (url.hash !== "#reload") {
+                history.replaceState(null, "", "#reload");
+                location.reload();
+            } else {
+                url.hash = "";
+                url.searchParams.set("navigated", "1");
+                location.replace(url);
+            }
+            return new Promise(() => {});
+        }
 
         const clone = stream.getVideoTracks()[0].clone();
         tracks.push(clone);

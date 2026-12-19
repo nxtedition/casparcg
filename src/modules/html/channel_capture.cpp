@@ -5,14 +5,19 @@
 #include <core/consumer/output.h>
 #include <core/frame/frame.h>
 #include <core/frame/frame_factory.h>
+#include <core/producer/stage.h>
 #include <core/video_channel.h>
+
+#include <boost/config.hpp>
 
 #include <include/base/cef_callback.h>
 #include <include/cef_parser.h>
 #include <include/cef_shared_process_message_builder.h>
 #include <include/wrapper/cef_closure_task.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -36,17 +41,27 @@ bool local_template(CefRefPtr<CefFrame> frame)
            ((scheme == "http" || scheme == "https") && (host == "localhost" || host == "127.0.0.1" || host == "[::1]"));
 }
 
+// Keep the BGRA64LE conversion outside the exception handling in the worker.
+// GCC can then vectorize the loop even with -fnon-call-exceptions.
+BOOST_NOINLINE void copy_high_bytes(uint8_t* dst, const uint8_t* src, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+        dst[i] = src[2 * i + 1];
+}
+
 // Shared memory layout: header, optional packed BGRA8, optional interleaved stereo S32.
 struct frame_header
 {
     int    channel;
-    int    id;       // Browser subscription for shared-memory acknowledgements.
+    int    id; // Browser subscription for shared-memory acknowledgements.
+    int    sequence;
     int    video_id; // Renderer stream for this set of video tracks, or zero for audio only.
     int    width;
     int    height;
     int    sample_rate;
     int    display_width;
     double timestamp;
+    double fps;
 };
 
 } // namespace
@@ -57,7 +72,26 @@ struct channel_capture::subscription
     int                                id;
     std::atomic<int>                   video_id{0};
     std::atomic<bool>                  audio{false};
-    std::atomic<int>                   pending{0};
+
+    // Only the channel thread reserves slots. A queued copy cannot expire.
+    // The UI thread publishes the deadline before the positive sequence number.
+    struct slot
+    {
+        std::atomic<int>                      sequence{0}; // zero = free, -1 = queued, positive = awaiting ACK
+        std::chrono::steady_clock::time_point deadline;
+
+        bool reserve()
+        {
+            const int current = sequence;
+            if (current < 0 || (current > 0 && std::chrono::steady_clock::now() < deadline))
+                return false;
+            sequence = -1;
+            return true;
+        }
+    };
+    std::array<slot, 2> pending;
+    int                 next_sequence = 0;
+    double              last_fps      = 0.0;
 
 #ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
     // The stream and export lease belong to the browser UI thread.
@@ -164,24 +198,15 @@ struct channel_capture::subscription
 #endif
     }
 
-    static void send_frame(CefRefPtr<CefFrame>         target,
-                           std::weak_ptr<subscription> weak,
-                           frame_header                header,
-                           int                         channels,
-                           core::const_frame           frame)
+    static CefRefPtr<CefProcessMessage>
+    build_frame(const frame_header& header, int channels, const core::const_frame& frame)
     {
-        auto sub = weak.lock();
-        if (!sub)
-            return;
-
         const size_t video_size = size_t(header.width) * header.height * 4;
         const auto&  audio      = frame.audio_data();
         const auto   samples    = header.sample_rate && channels >= 2 ? audio.size() / channels : 0;
         auto builder = CefSharedProcessMessageBuilder::Create(frame_message, sizeof(header) + video_size + samples * 8);
-        if (!builder || !builder->IsValid()) {
-            --sub->pending;
-            return;
-        }
+        if (!builder || !builder->IsValid())
+            return nullptr;
 
         auto data = static_cast<uint8_t*>(builder->Memory());
         std::memcpy(data, &header, sizeof(header));
@@ -195,9 +220,7 @@ struct channel_capture::subscription
             } else if (!high_depth) {
                 std::memcpy(data, image.data(), video_size);
             } else {
-                // The high-depth mixer outputs BGRA64LE.
-                for (size_t i = 0; i < video_size; ++i)
-                    data[i] = image.data()[2 * i + 1];
+                copy_high_bytes(data, image.data(), video_size);
             }
         }
         auto stereo = reinterpret_cast<int32_t*>(data + video_size);
@@ -205,7 +228,47 @@ struct channel_capture::subscription
             stereo[2 * i]     = audio.data()[channels * i];
             stereo[2 * i + 1] = audio.data()[channels * i + 1];
         }
-        target->SendProcessMessage(PID_RENDERER, builder->Build());
+        return builder->Build();
+    }
+
+    static void send_frame(CefRefPtr<CefFrame>          target,
+                           std::weak_ptr<subscription>  weak,
+                           size_t                       index,
+                           int                          sequence,
+                           CefRefPtr<CefProcessMessage> message)
+    {
+        // Check the subscription on the UI thread after the copy. A navigation
+        // or unsubscribe may have invalidated it while the worker was running.
+        auto sub = weak.lock();
+        if (!sub || !sub->connection.connected())
+            return;
+        auto& pending    = sub->pending[index];
+        pending.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        pending.sequence = sequence;
+        target->SendProcessMessage(PID_RENDERER, message);
+    }
+
+    static void prepare_frame(CefRefPtr<CefFrame>         target,
+                              std::weak_ptr<subscription> weak,
+                              size_t                      index,
+                              frame_header                header,
+                              int                         channels,
+                              core::const_frame           frame)
+    {
+        auto sub = weak.lock();
+        if (!sub)
+            return;
+        try {
+            auto message = build_frame(header, channels, frame);
+            if (message &&
+                CefPostTask(TID_UI,
+                            base::BindOnce(
+                                &subscription::send_frame, target, weak, index, header.sequence, std::move(message))))
+                return;
+        } catch (...) {
+            CASPAR_LOG_CURRENT_EXCEPTION();
+        }
+        sub->pending[index].sequence = 0;
     }
 };
 
@@ -250,14 +313,26 @@ void channel_capture::clear()
     for (auto& [index, sub] : subscriptions_)
         sub->stop();
     subscriptions_.clear();
+    worker_ = nullptr;
 }
 
 CefRefPtr<CefDictionaryValue> channel_capture::extra_info() const
 {
     auto info = CefDictionaryValue::Create();
     auto list = CefListValue::Create();
-    for (const auto& [index, channel] : channels_)
-        list->SetInt(list->GetSize(), index);
+    for (const auto& [index, weak] : channels_) {
+        if (auto channel = weak.lock()) {
+            const auto format = channel->stage()->video_format_desc();
+            // Seed getSettings() before the first frame arrives.
+            auto entry = CefListValue::Create();
+            entry->SetDouble(0, index);
+            entry->SetDouble(1, format.square_width);
+            entry->SetDouble(2, format.height);
+            entry->SetDouble(3, format.fps);
+            entry->SetDouble(4, format.audio_sample_rate);
+            list->SetList(list->GetSize(), entry);
+        }
+    }
     info->SetList("channels", list);
     info->SetBool("allowRemoteCapture", allow_remote_);
     return info;
@@ -270,16 +345,21 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
         return false;
 
     const auto args = message->GetArgumentList();
-    if (!args || args->GetSize() != (name == ack_message ? 2 : 3))
+    if (!args || args->GetSize() != 3)
         return true;
 
     const int index    = args->GetInt(0);
     auto      existing = subscriptions_.find(index);
     if (name == ack_message) {
-        // A late acknowledgement must not give a new stream extra capacity.
-        if (existing != subscriptions_.end() && existing->second->id == args->GetInt(1) &&
-            existing->second->pending > 0)
-            --existing->second->pending;
+        // A late or duplicate ACK cannot release a replacement frame.
+        const int sequence = args->GetInt(2);
+        if (existing != subscriptions_.end() && existing->second->id == args->GetInt(1) && sequence > 0) {
+            for (auto& pending : existing->second->pending) {
+                int expected = sequence;
+                if (pending.sequence.compare_exchange_strong(expected, 0))
+                    break;
+            }
+        }
         return true;
     }
 
@@ -292,6 +372,8 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
         if (existing != subscriptions_.end())
             existing->second->stop();
         subscriptions_.erase(index);
+        if (subscriptions_.empty())
+            worker_ = nullptr;
         return true;
     }
     auto it = channels_.find(index);
@@ -299,6 +381,11 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
         return true;
     auto channel = it->second.lock();
     if (!channel)
+        return true;
+
+    if (!worker_)
+        worker_ = CefThread::CreateThread("CasparCG capture");
+    if (!worker_)
         return true;
 
     auto sub   = existing == subscriptions_.end() ? std::make_shared<subscription>() : existing->second;
@@ -324,8 +411,9 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
     if (existing != subscriptions_.end())
         return true;
 
+    auto worker     = worker_->GetTaskRunner();
     sub->id         = ++next_id_;
-    sub->connection = channel->output().subscribe([frame, index, weak = std::weak_ptr(sub), timestamp = 0.0](
+    sub->connection = channel->output().subscribe([frame, index, weak = std::weak_ptr(sub), worker, timestamp = 0.0](
                                                       const core::const_frame&       source,
                                                       const core::video_format_desc& format) mutable {
         auto sub = weak.lock();
@@ -336,12 +424,14 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
         const int    video_id = sub->video_id;
         frame_header header{index,
                             sub->id,
+                            0,
                             video_id,
                             video_id ? format.width : 0,
                             video_id ? format.height : 0,
                             sub->audio ? format.audio_sample_rate : 0,
                             format.square_width,
-                            timestamp};
+                            timestamp,
+                            format.fps};
         timestamp += 1000000.0 / format.fps;
 
 #ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
@@ -351,20 +441,28 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
                 if (!CefPostTask(TID_UI, base::BindOnce(&subscription::send_gpu, weak, header, std::move(buffer))))
                     --sub->queued;
             }
-            // Audio stays on the independent shared-memory path, even if
-            // CEF applies video backpressure.
-            if (!header.sample_rate)
+            // Send audio independently of GPU backpressure. Video-only tracks
+            // need just the header when the nominal frame rate changes.
+            if (!header.sample_rate && sub->last_fps == format.fps)
                 return;
             header.width = header.height = 0;
         }
 #endif
         // Bound queued work and unacknowledged IPC together. Never wait for CEF on the channel thread.
-        if (sub->pending >= 2)
-            return;
-        ++sub->pending;
-        if (!CefPostTask(TID_FILE_USER_VISIBLE,
-                         base::BindOnce(&subscription::send_frame, frame, weak, header, format.audio_channels, source)))
-            --sub->pending;
+        for (size_t i = 0; i < sub->pending.size(); ++i) {
+            if (!sub->pending[i].reserve())
+                continue;
+            if (sub->next_sequence == std::numeric_limits<int>::max())
+                sub->next_sequence = 0;
+            header.sequence = ++sub->next_sequence;
+            auto task       = CefCreateClosureTask(
+                base::BindOnce(&subscription::prepare_frame, frame, weak, i, header, format.audio_channels, source));
+            if (!worker->PostTask(task))
+                sub->pending[i].sequence = 0;
+            else
+                sub->last_fps = format.fps;
+            break;
+        }
     });
     subscriptions_.emplace(index, std::move(sub));
     return true;
@@ -372,19 +470,33 @@ bool channel_capture::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcess
 
 void media_devices::install(CefRefPtr<CefV8Context> context)
 {
+    active_context = nullptr;
+    deliver        = nullptr;
     if (!channels || !channels->GetSize() || (!allow_remote && !local_template(context->GetFrame())))
         return;
 
-    auto indices = CefV8Value::CreateArray(static_cast<int>(channels->GetSize()));
-    for (size_t i = 0; i < channels->GetSize(); ++i)
-        indices->SetValue(static_cast<int>(i), CefV8Value::CreateInt(channels->GetInt(i)));
+    active_context = context;
+    auto inputs    = CefV8Value::CreateArray(static_cast<int>(channels->GetSize()));
+    for (size_t i = 0; i < channels->GetSize(); ++i) {
+        auto entry = channels->GetList(i);
+        auto input = CefV8Value::CreateArray(static_cast<int>(entry->GetSize()));
+        for (size_t j = 0; j < entry->GetSize(); ++j)
+            input->SetValue(static_cast<int>(j), CefV8Value::CreateDouble(entry->GetDouble(j)));
+        inputs->SetValue(static_cast<int>(i), input);
+    }
 
     CefRefPtr<CefV8Value>     init;
     CefRefPtr<CefV8Exception> exception;
     if (context->Eval(media_devices_script, "casparcg/media_devices.js", 1, init, exception)) {
         auto subscribe = CefV8Value::CreateFunction("subscribe", new subscribe_handler);
-        deliver        = init->ExecuteFunction(nullptr, {indices, subscribe});
+        deliver        = init->ExecuteFunction(nullptr, {inputs, subscribe});
     }
+}
+
+bool media_devices::can_deliver(const CefRefPtr<CefV8Context>& context) const
+{
+    return context && active_context && context->IsSame(active_context) && deliver && deliver->IsValid() &&
+           deliver->IsFunction();
 }
 
 #ifdef CASPAR_CEF_SHARED_VIDEO_STREAM
@@ -395,7 +507,7 @@ bool media_devices::on_shared_video_frame(CefRefPtr<CefV8Context> context,
     // Only IDs originating from the renderer's signed integer subscription message are valid.
     if (!stream_id || stream_id > std::numeric_limits<int>::max())
         return false;
-    if (!deliver || !deliver->IsValid() || !deliver->IsFunction())
+    if (!can_deliver(context))
         return false;
     auto shared = deliver->GetValue("shared");
     if (!shared || !shared->IsFunction())
@@ -425,7 +537,7 @@ bool media_devices::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMe
     const auto audio_size = region->Size() - sizeof(header) - video_size;
 
     auto context = frame->GetV8Context();
-    if (deliver && deliver->IsValid() && deliver->IsFunction() && context && context->Enter()) {
+    if (can_deliver(context) && context->Enter()) {
         deliver->ExecuteFunction(
             nullptr,
             {CefV8Value::CreateInt(header.channel),
@@ -435,6 +547,7 @@ bool media_devices::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMe
              CefV8Value::CreateInt(header.height),
              CefV8Value::CreateInt(header.display_width),
              CefV8Value::CreateInt(header.sample_rate),
+             CefV8Value::CreateDouble(header.fps),
              video_size ? CefV8Value::CreateArrayBufferWithCopy(data, video_size) : CefV8Value::CreateNull(),
              audio_size ? CefV8Value::CreateArrayBufferWithCopy(data + video_size, audio_size)
                         : CefV8Value::CreateNull()});
@@ -444,6 +557,7 @@ bool media_devices::on_message(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMe
     auto ack = CefProcessMessage::Create(ack_message);
     ack->GetArgumentList()->SetInt(0, header.channel);
     ack->GetArgumentList()->SetInt(1, header.id);
+    ack->GetArgumentList()->SetInt(2, header.sequence);
     frame->SendProcessMessage(PID_BROWSER, ack);
     return true;
 }

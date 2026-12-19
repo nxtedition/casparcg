@@ -79,6 +79,8 @@ window.addEventListener("pagehide", () => stream.getTracks().forEach(track => tr
 The channel inputs support selection by `deviceId`. Video follows the mixed
 channel output at its source resolution and field rate.
 Audio uses the first stereo pair. Omit either constraint to capture just one track.
+Call `track.getSettings()` to read the video display width, height and frame rate
+or the audio channel count and sample rate. Cloned tracks report the same settings.
 Requests without a channel device ID use CEF's normal devices. Use a separate
 channel for the preview to avoid video or audio feedback.
 
